@@ -42,9 +42,11 @@ describe('Health Check', () => {
 
 ---
 
-### 1.3 How Database Mocking Makes Tests Run in ~2 Seconds
+### 1.3 How Database Mocking Works (and Why Jest Doesn't Create Mock Tables)
 
-Normally, querying a remote MySQL server takes 100–300 ms per query and modifies real data. In unit/integration tests, we replace the database pool with a fast in-memory **mock**:
+A common question is: *"Does Jest create fake MySQL tables in memory?"* **No.** In our mocked tests, Jest does **not** run SQL or create any SQL tables.
+
+Instead, `jest.mock('../src/config/db', ...)` replaces `pool.query` and `pool.getConnection` with plain JavaScript stub functions (`jest.fn()`):
 
 ```js
 jest.mock('../src/config/db', () => ({
@@ -55,7 +57,7 @@ jest.mock('../src/config/db', () => ({
 const pool = require('../src/config/db');
 ```
 
-Because `jest.mock(...)` runs before `app` is imported, every service (`auth.service.js`, `provider.service.js`) receives the fake `pool` instead of the real MySQL connection.
+When a service runs `await pool.query('SELECT ...', [id])`, MySQL is never called. Instead, our test pre-loads what `pool.query` should return for that call using `mockResolvedValueOnce(...)`:
 
 **Example — Testing `GET /api/v1/provider/profile` without touching MySQL:**
 
@@ -81,6 +83,22 @@ it('returns formatted provider profile and owner details', async () => {
 - You can simulate a crash mid-transaction (`conn.query.mockRejectedValueOnce(new Error('DB failure'))`) and verify `conn.rollback()` was called.
 - You can simulate MySQL's `ER_DUP_ENTRY` race condition without having to time two parallel requests manually.
 - Note: `clearMocks: true` in [`backend/jest.config.js`](../backend/jest.config.js) resets mock call counts before every test so tests never leak state.
+
+---
+
+### 1.4 If Mocked Tests Don't Use Real Tables, Why Trust Them? Is Manual Testing Still Needed?
+
+**What mocked Jest tests DO prove (100% real):**
+- Your **actual** Express routes, auth middleware, JWT verification, Zod validation, `AppError` handling, response formatting (`camelCase`, booleans, `HH:MM`), slot math, and transaction `commit`/`rollback` flow.
+- We also assert the exact SQL parameters passed to `pool.query` (e.g., verifying `req.providerId` was used and unknown fields were stripped).
+
+**What mocked Jest tests do NOT prove:**
+- Whether a SQL query has a syntax typo, a misspelled column name, or violates a MySQL `CHECK` / `FOREIGN KEY` constraint.
+- Whether `SELECT ... FOR UPDATE` row locking actually blocks concurrent requests under load.
+
+**So is manual testing still necessary?**
+- **During development:** Do **one quick Postman smoke test** per new endpoint (happy path) to confirm your live MySQL database and SQL queries match. You do **not** need to manually repeat every validation or edge case in Postman because Jest already verified those.
+- **In CI/CD & Concurrency Testing (later):** You run Jest against a **real temporary MySQL database** built from [`backend/database/schema.sql`](../backend/database/schema.sql). That tests both your JS code *and* your real SQL tables automatically, so no manual testing is needed before deploying.
 
 ---
 
@@ -214,22 +232,25 @@ Every protected provider route runs three middlewares in order ([`backend/src/mi
 
 ---
 
-### 3.3 Validation & Unknown-Field Stripping
+### 3.3 How Zod Validation Works (`validate.js`)
 
-All request payloads are validated with **Zod** via [`backend/src/middleware/validate.js`](../backend/src/middleware/validate.js):
+Every endpoint validates incoming `req.body`, `req.query`, or `req.params` using **Zod** before the controller runs ([`backend/src/middleware/validate.js`](../backend/src/middleware/validate.js)):
 
-- Invalid inputs return `400 Bad Request` with field-level details:
-  ```json
-  {
-    "success": false,
-    "message": "Validation failed",
-    "errors": [
-      { "field": "pincode", "message": "Pincode must be a valid 6-digit Indian pincode" }
-    ]
-  }
-  ```
-- **Unknown fields are automatically stripped** before reaching the controller or SQL (e.g., sending `"is_active": false` or `"role": "admin"` in a profile update or registration body is silently ignored).
-- **Dynamic `UPDATE` queries** only build `SET col = ?` from a strict whitelist of allowed columns.
+```text
+Incoming req.body / req.query / req.params
+   │
+   ▼
+schema.safeParse(input)
+   ├── Invalid ──► AppError(400, "Validation failed", { errors: [...] })
+   └── Valid   ──► req[source] = result.data  (cleaned + unknown fields removed!)
+```
+
+**Key features we use in Zod schemas:**
+1. **Type & range enforcement:** e.g., `z.number().int().min(5).max(240)` for `slot_duration_min`, or `z.boolean()` for `is_active` (strict—rejects strings like `"false"` in JSON bodies).
+2. **Normalization:** `.trim()` removes leading/trailing spaces before checking `.min()`/`.max()`, `.toLowerCase()` normalizes emails, and `z.preprocess(...)` turns empty optional strings like `contact_phone: ""` into `null`.
+3. **Unknown-field stripping:** `z.object(...)` strips extra keys by default, so sending `"role": "admin"` or `"is_active": false` to `register-provider` or `PUT /profile` is silently ignored and never reaches SQL.
+4. **Custom cross-field rules:** `.refine(...)` ensures `PUT /profile` and `PUT /services/:id` have at least one field, and `.superRefine(...)` checks `open_time < close_time` in schedule sessions while naming the offending day and time.
+5. **Query param transforms:** Query strings like `?service_id=3&is_active=true` arrive as strings in Express, so Zod validates them with regex/enum and transforms them into numbers/booleans (`service_id` → `3`, `is_active` → `true`).
 
 ---
 
@@ -244,7 +265,28 @@ All request payloads are validated with **Zod** via [`backend/src/middleware/val
 
 ---
 
-### 3.5 Transactions & Timezone Consistency
+### 3.5 Transactions, Date/Time (IST) & Slot Generation
 
-- **Transactions:** Any multi-table write (like `register-provider` inserting into `users` and `providers`) uses `pool.getConnection()` → `beginTransaction()` → `commit()` / `rollback()` → `release()` in `finally`.
-- **IST Timezone:** `TZ=Asia/Kolkata` and `timezone: '+05:30'` with `dateStrings: true` on the MySQL pool ensure dates and times are never shifted by UTC conversions. Server-side "now" comparisons always use `getNowIST()` in [`backend/src/utils/time.js`](../backend/src/utils/time.js).
+#### Transactions
+Any multi-table write (like `register-provider` inserting into `users` and `providers`, or `replaceSchedule` updating `schedules` and regenerating `slots`) uses:
+`pool.getConnection()` → `beginTransaction()` → `commit()` / `rollback()` → `release()` in `finally`.
+
+#### How Date & Time Work (`backend/src/utils/time.js`)
+Date bugs usually happen when JavaScript converts a `YYYY-MM-DD` string into a local `Date` object and shifts it by UTC (`-05:30`). SlotSure avoids this in three ways:
+
+1. **MySQL Pool Settings ([`backend/src/config/db.js`](../backend/src/config/db.js)):**
+   `dateStrings: true` and `timezone: '+05:30'` tell `mysql2` to return dates and times as plain strings (`"2026-12-07"`, `"09:00:00"`) instead of JS `Date` objects.
+2. **Server Clock in IST (`getNowIST()`):**
+   Uses `Intl.DateTimeFormat` locked to `timeZone: 'Asia/Kolkata'` so `"today"` and `"now"` are always IST—even if the server is hosted in a UTC data center.
+3. **UTC Calendar Math (`isValidCalendarDate`, `addDaysToDate`, `getDayOfWeek`):**
+   Pure `YYYY-MM-DD` operations use `Date.UTC(year, month - 1, day)` rather than local `new Date(...)`:
+   - `isValidCalendarDate("2026-02-30")` catches impossible dates because `Date.UTC(2026, 1, 30)` overflows into March (`getUTCMonth() !== 1`).
+   - `addDaysToDate("2026-12-07", 7)` safely steps calendar days without local timezone or daylight-saving shifts.
+   - `getDayOfWeek("2026-12-07")` returns `0` (Sunday) through `6` (Saturday) to match `schedules.day_of_week`.
+
+#### How On-Demand Slot Generation Works ([`backend/src/utils/slotGenerator.js`](../backend/src/utils/slotGenerator.js))
+SlotSure does **not** use cron jobs to pre-create slots. Instead, `generateSlotsForService(conn, service, fromDate, toDate)` runs in two places (when saving a schedule in API 12, and when listing slots for a date inside the booking window in API 13):
+1. Clamps `[fromDate, toDate]` to `[todayIST, todayIST + advance_booking_days]`.
+2. Loops through each date, finds matching `schedules` rows for that weekday, and steps from `open_time` in `slot_duration_min` increments (dropping any partial slot at the end).
+3. For today's date, skips slots whose `end_time <= nowIST` (currently running slots are still created).
+4. Inserts all slots in one multi-row `INSERT IGNORE INTO slots ...` query—the unique key `uq_slot (service_id, slot_date, start_time)` makes it safe to run repeatedly or concurrently without duplicating or overwriting existing slots.
