@@ -6,6 +6,8 @@ const {
   attachProvider,
 } = require('../../middleware/auth');
 const servicesController = require('./services.controller');
+const slotsController = require('../slots/slots.controller');
+const { closeDaySchema } = require('../slots/slots.validation');
 const {
   serviceIdParamSchema,
   listServicesQuerySchema,
@@ -56,6 +58,13 @@ router.put(
   validate(serviceIdParamSchema, 'params'),
   validate(replaceScheduleSchema),
   servicesController.replaceSchedule
+);
+
+router.post(
+  '/:id/close-day',
+  validate(serviceIdParamSchema, 'params'),
+  validate(closeDaySchema),
+  slotsController.closeDay
 );
 
 module.exports = router;

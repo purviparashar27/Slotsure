@@ -87,6 +87,168 @@ async function listSlots(providerId, serviceId, date) {
   };
 }
 
+/**
+ * Close a single open, non-ended slot, cancelling its booked appointments if confirm is true.
+ */
+async function closeSlot(providerId, slotId, { confirm, reason }) {
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+
+    const [rows] = await conn.query(
+      `SELECT s.id, s.slot_date, s.end_time, s.status, s.booked_count
+       FROM slots s
+       JOIN services sv ON sv.id = s.service_id
+       WHERE s.id = ? AND sv.provider_id = ?
+       FOR UPDATE OF s`,
+      [slotId, providerId]
+    );
+
+    const slot = rows[0];
+    if (!slot) {
+      throw new AppError(404, 'Slot not found');
+    }
+
+    if (slot.status === 'closed') {
+      throw new AppError(400, 'This slot is already closed');
+    }
+
+    const { date: todayIST, time: nowIST } = getNowIST();
+    if (slot.slot_date < todayIST || (slot.slot_date === todayIST && slot.end_time <= nowIST)) {
+      throw new AppError(400, 'Cannot close a slot that has already ended');
+    }
+
+    const bookedCount = Number(slot.booked_count);
+    if (bookedCount > 0 && confirm !== true) {
+      await conn.rollback();
+      throw new AppError(
+        409,
+        `This slot has ${bookedCount} booked appointment(s). Send confirm: true to cancel them and close the slot.`,
+        { data: { bookedCount } }
+      );
+    }
+
+    if (bookedCount > 0) {
+      await conn.query(
+        `UPDATE appointments
+         SET status = 'cancelled', cancelled_by = 'provider', cancel_reason = ?
+         WHERE slot_id = ? AND status = 'booked'`,
+        [reason, slotId]
+      );
+    }
+
+    await conn.query("UPDATE slots SET status = 'closed', booked_count = 0 WHERE id = ?", [
+      slotId,
+    ]);
+
+    await conn.commit();
+
+    return {
+      slotId: slot.id,
+      status: 'closed',
+      appointmentsCancelled: bookedCount,
+    };
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally {
+    conn.release();
+  }
+}
+
+/**
+ * Close all open, non-ended slots of an owned service for a specific date.
+ */
+async function closeDay(providerId, serviceId, { date, confirm, reason }) {
+  const { date: todayIST, time: nowIST } = getNowIST();
+  if (date < todayIST) {
+    throw new AppError(400, 'Date cannot be in the past');
+  }
+
+  const [serviceRows] = await pool.query(
+    'SELECT id FROM services WHERE id = ? AND provider_id = ? LIMIT 1',
+    [serviceId, providerId]
+  );
+
+  if (serviceRows.length === 0) {
+    throw new AppError(404, 'Service not found');
+  }
+
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+
+    const [slotRows] = await conn.query(
+      `SELECT id, status, booked_count, end_time
+       FROM slots
+       WHERE service_id = ? AND slot_date = ?
+       ORDER BY id ASC
+       FOR UPDATE`,
+      [serviceId, date]
+    );
+
+    if (slotRows.length === 0) {
+      throw new AppError(404, 'No slots found for this date');
+    }
+
+    const slotsToCloseList = slotRows.filter(
+      (s) => s.status === 'open' && !(date === todayIST && s.end_time <= nowIST)
+    );
+    const slotsSkipped = slotRows.length - slotsToCloseList.length;
+    const slotsToClose = slotsToCloseList.length;
+
+    const bookedTotal = slotsToCloseList.reduce(
+      (sum, s) => sum + Number(s.booked_count),
+      0
+    );
+
+    if (bookedTotal > 0 && confirm !== true) {
+      await conn.rollback();
+      throw new AppError(
+        409,
+        `This day has ${bookedTotal} booked appointment(s) across ${slotsToClose} slot(s). Send confirm: true to cancel them and close the day.`,
+        { data: { slotsToClose, bookedCount: bookedTotal } }
+      );
+    }
+
+    if (slotsToClose > 0) {
+      const slotIds = slotsToCloseList.map((s) => s.id);
+      const placeholders = slotIds.map(() => '?').join(', ');
+
+      if (bookedTotal > 0) {
+        await conn.query(
+          `UPDATE appointments
+           SET status = 'cancelled', cancelled_by = 'provider', cancel_reason = ?
+           WHERE slot_id IN (${placeholders}) AND status = 'booked'`,
+          [reason, ...slotIds]
+        );
+      }
+
+      await conn.query(
+        `UPDATE slots SET status = 'closed', booked_count = 0 WHERE id IN (${placeholders})`,
+        slotIds
+      );
+    }
+
+    await conn.commit();
+
+    return {
+      serviceId,
+      date,
+      slotsClosed: slotsToClose,
+      appointmentsCancelled: bookedTotal,
+      slotsSkipped,
+    };
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally {
+    conn.release();
+  }
+}
+
 module.exports = {
   listSlots,
+  closeSlot,
+  closeDay,
 };

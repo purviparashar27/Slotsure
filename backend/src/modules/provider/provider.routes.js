@@ -6,7 +6,10 @@ const {
   attachProvider,
 } = require('../../middleware/auth');
 const providerController = require('./provider.controller');
-const { updateProviderProfileSchema } = require('./provider.validation');
+const {
+  updateProviderProfileSchema,
+  dashboardQuerySchema,
+} = require('./provider.validation');
 
 const router = express.Router();
 
@@ -18,6 +21,12 @@ router.put(
   '/profile',
   validate(updateProviderProfileSchema),
   providerController.updateProfile
+);
+
+router.get(
+  '/dashboard',
+  validate(dashboardQuerySchema, 'query'),
+  providerController.getDashboard
 );
 
 module.exports = router;

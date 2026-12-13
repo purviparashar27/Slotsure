@@ -19,7 +19,17 @@ async function updateProfile(req, res, next) {
   }
 }
 
+async function getDashboard(req, res, next) {
+  try {
+    const data = await providerService.getDashboard(req.providerId, req.query);
+    return sendSuccess(res, 200, 'Dashboard retrieved.', data);
+  } catch (err) {
+    return next(err);
+  }
+}
+
 module.exports = {
   getProfile,
   updateProfile,
+  getDashboard,
 };

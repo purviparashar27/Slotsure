@@ -6,7 +6,11 @@ const {
   attachProvider,
 } = require('../../middleware/auth');
 const slotsController = require('./slots.controller');
-const { listSlotsQuerySchema } = require('./slots.validation');
+const {
+  slotIdParamSchema,
+  listSlotsQuerySchema,
+  closeSlotSchema,
+} = require('./slots.validation');
 
 const router = express.Router();
 
@@ -16,6 +20,13 @@ router.get(
   '/',
   validate(listSlotsQuerySchema, 'query'),
   slotsController.listSlots
+);
+
+router.patch(
+  '/:id/close',
+  validate(slotIdParamSchema, 'params'),
+  validate(closeSlotSchema),
+  slotsController.closeSlot
 );
 
 module.exports = router;
